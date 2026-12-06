@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+/* El modo oscuro lo activa la app poniendo la clase "dark" en <html> */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ───── Colores (claro) ───── */
+:root {
+  --p: #4f46e5;      /* color principal */
+  --onp: #ffffff;    /* texto sobre el principal */
+  --pc: #e0e0ff;     /* contenedor principal (suave) */
+  --onpc: #1e1b6b;   /* texto sobre el contenedor */
+  --s: #fbf8ff;      /* fondo de la app */
+  --s1: #f1effa;     /* superficie 1 */
+  --s2: #e6e3f2;     /* superficie 2 */
+  --on: #1a1b25;     /* texto principal */
+  --on2: #5d5f71;    /* texto secundario */
+  --line: #d9d7e6;   /* bordes */
+  --outer: #e9e7f3;  /* fondo alrededor del "móvil" en escritorio */
+}
+/* ───── Colores (oscuro) ───── */
+.dark {
+  --p: #b4b2ff;
+  --onp: #1e1b6b;
+  --pc: #3a37a0;
+  --onpc: #e0e0ff;
+  --s: #13141a;
+  --s1: #1d1e26;
+  --s2: #2a2b35;
+  --on: #e5e4f0;
+  --on2: #a5a6b8;
+  --line: #33343f;
+  --outer: #0b0c10;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--outer);
+  color: var(--on);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+button { cursor: pointer; }
+
+@layer components {
+  .home-card {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    width: 100%;
+    min-height: 112px;
+    padding: 1.25rem;
+    border-radius: 28px;
+    text-align: left;
+    transition: transform .15s ease, filter .15s ease;
+  }
+  .home-card:active { transform: scale(.98); }
+
+  .sec-h {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    margin-bottom: .75rem;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .field {
+    display: flex;
+    align-items: center;
+    gap: .25rem;
+    height: 48px;
+    padding: 0 .5rem 0 .875rem;
+    border-radius: 16px;
+    background: var(--s1);
+    border: 1px solid var(--line);
+    color: var(--on);
+  }
+  .field:focus-within { border-color: var(--p); }
+  .field input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    outline: none;
+    font-size: 16px;
+    color: inherit;
+  }
+  .field button {
+    width: 32px;
+    height: 32px;
+    display: grid;
+    place-items: center;
+    border-radius: 999px;
+    color: var(--on2);
+    flex-shrink: 0;
+  }
+
+  .no-bar { scrollbar-width: none; }
+  .no-bar::-webkit-scrollbar { display: none; }
+
+  /* Animaciones */
+  .fade-in { animation: fade-in .2s ease-out; }
+  .sheet-up { animation: sheet-up .28s cubic-bezier(.2, .8, .2, 1); }
+  .pop-in { animation: pop-in .22s cubic-bezier(.2, .8, .2, 1); }
+  .toast-in { animation: toast-in .25s cubic-bezier(.2, .8, .2, 1); }
+  .bell-ring { animation: bell-ring 1s ease-in-out 2; transform-origin: 50% 20%; }
+
+  .ring-pulse {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    border: 3px solid #E53935;
+    animation: ring-pulse 1.2s ease-out infinite;
+    pointer-events: none;
+  }
+  .eq {
+    display: block;
+    width: 3px;
+    height: 100%;
+    border-radius: 2px;
+    background: currentColor;
+    animation: eq .8s ease-in-out infinite;
+    transform-origin: bottom;
+  }
+}
+
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes pop-in { from { transform: scale(.96); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes toast-in { from { transform: translateY(16px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes ring-pulse { from { transform: scale(1); opacity: .7; } to { transform: scale(1.6); opacity: 0; } }
+@keyframes eq { 0%, 100% { transform: scaleY(.3); } 50% { transform: scaleY(1); } }
+@keyframes bell-ring {
+  0%, 100% { transform: rotate(0); }
+  15% { transform: rotate(14deg); } 30% { transform: rotate(-12deg); }
+  45% { transform: rotate(9deg); } 60% { transform: rotate(-6deg); } 75% { transform: rotate(3deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
