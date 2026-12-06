@@ -111,6 +111,7 @@ function colorOf(n, tags) {
 }
 
 const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /* ───────────── Compartir: WhatsApp y Google Calendar ───────────── */
 function shareText(n, tags) {
@@ -1806,11 +1807,11 @@ function SettingsView({ onBack, mode, setMode, notes, done, lastBackup, busy, on
           <h3 className="sec-h"><Icon n="shield" s={16} />Copia de seguridad</h3>
           <div className="rounded-[24px] bg-[var(--s1)] p-4">
             <p className="text-[14px] text-[var(--on2)] leading-relaxed">Guarda en un solo archivo todas tus notas, etiquetas, colores, historial, fotos y audios. Úsalo para cambiar de móvil o por si acaso.</p>
-            <p className="mt-3 text-[13px] text-[var(--on2)] tabular-nums">{notes.length} notas · {done.length} hechas · {media.p} fotos · {media.a} audios</p>
+            <p className="mt-3 text-[13px] text-[var(--on2)] tabular-nums">{plural(notes.length, 'nota', 'notas')} · {plural(done.length, 'hecha', 'hechas')} · {media.p === '…' ? '…' : plural(media.p, 'foto', 'fotos')} · {media.a === '…' ? '…' : plural(media.a, 'audio', 'audios')}</p>
             <p className="mt-1 text-[13px] text-[var(--on2)]">{lastBackup ? 'Última copia: ' + fmtStamp(lastBackup) : 'Aún no has hecho ninguna copia.'}</p>
             <div className="grid gap-2 mt-4">
               <button disabled={!!busy} onClick={onExport} className={btn + ' bg-[var(--p)] text-[var(--onp)]'}><Icon n="download" />Descargar copia</button>
-              <button disabled={!!busy} onClick={onShare} className={btn + ' bg-[var(--s)] border border-[var(--line)]'}><Icon n="share" className="text-[var(--p)]" />Compartir copia (WhatsApp, Drive…)</button>
+              <button disabled={!!busy} onClick={onShare} className={btn + ' bg-[var(--s)] border border-[var(--line)]'}><Icon n="share" className="text-[var(--p)] shrink-0" /><span className="text-left leading-tight">Compartir copia<span className="block text-[12px] font-normal text-[var(--on2)]">WhatsApp, Drive, correo…</span></span></button>
               <button disabled={!!busy} onClick={() => fileRef.current && fileRef.current.click()} className={btn + ' bg-[var(--s)] border border-[var(--line)]'}><Icon n="upload" className="text-[var(--p)]" />Importar copia</button>
               <input ref={fileRef} type="file" accept=".json,application/json,text/plain" className="hidden"
                 onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) onImport(f); }} />
@@ -2058,7 +2059,7 @@ export default function App() {
     const when = p.exportedAt ? new Date(p.exportedAt).toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
     setDialog({
       title: '¿Restaurar esta copia?',
-      body: `Copia${when ? ' del ' + when : ''}: ${nN} notas, ${nD} hechas, ${(p.photos || []).length} fotos y ${(p.audios || []).length} audios. Reemplazará todo lo que hay ahora en la agenda.`,
+      body: `Copia${when ? ' del ' + when : ''}: ${plural(nN, 'nota', 'notas')}, ${plural(nD, 'hecha', 'hechas')}, ${plural((p.photos || []).length, 'foto', 'fotos')} y ${plural((p.audios || []).length, 'audio', 'audios')}. Reemplazará todo lo que hay ahora en la agenda.`,
       ok: 'Restaurar', onOk: () => restoreBackup(p),
     });
   }
