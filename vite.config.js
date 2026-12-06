@@ -13,6 +13,14 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
+      // Service Worker propio (src/sw.js): offline + compartir + actualización instantánea
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.js',
+      injectRegister: false, // se registra en src/pwa.js (para mostrar el aviso de nueva versión)
+      injectManifest: {
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest,json}'],
+      },
       includeAssets: ['icon.svg', 'apple-touch-icon.png'],
       manifestFilename: 'manifest.json',
       manifest: {
@@ -33,10 +41,18 @@ export default defineConfig({
           { src: 'icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
           { src: 'icon.svg', sizes: 'any', type: 'image/svg+xml' },
         ],
-      },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest,json}'],
-        navigateFallback: BASE + 'index.html',
+        // Aparecer en el menú "Compartir" de Android
+        share_target: {
+          action: BASE + 'share-target',
+          method: 'POST',
+          enctype: 'multipart/form-data',
+          params: {
+            title: 'title',
+            text: 'text',
+            url: 'url',
+            files: [{ name: 'images', accept: ['image/*', '.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic'] }],
+          },
+        },
       },
     }),
   ],

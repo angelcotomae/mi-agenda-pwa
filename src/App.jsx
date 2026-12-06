@@ -1,5 +1,7 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useContext, createContext, useCallback } from 'react';
 import { createRoot } from 'react-dom/client';
+import { putPhoto, getPhoto, delPhotos, photoKeys, takeInbox } from './db.js';
+import { onUpdateReady } from './pwa.js';
 
 /* ───────────── Iconos (trazos de lucide, en línea) ───────────── */
 const ICONS = {
@@ -27,6 +29,11 @@ const ICONS = {
   sparkles: '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
   tag: '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r="1"/>',
   flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22v-7"/>',
+  camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+  image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  chat: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M8.5 9.5c0 3 2.5 6 6 6l1.2-1.4-2-1-1 .8c-1-.4-2-1.4-2.4-2.4l.8-1-1-2Z"/>',
+  calplus: '<path d="M8 2v4M16 2v4M21 12V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8M3 10h18M16 19h6M19 16v6"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
 };
 function Icon({ n, s = 22, className = '', sw = 2 }) {
   return (
@@ -88,6 +95,255 @@ function colorOf(n, tags) {
   if (n.colorFrom === 'prio' && pc) return pc;
   if (tag) return tag.color;
   return pc || null;
+}
+
+const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+/* ───────────── Compartir: WhatsApp y Google Calendar ───────────── */
+function shareText(n, tags) {
+  const tag = tags.find((t) => t.id === n.tagId);
+  const lines = ['📌 ' + n.text.trim()];
+  if (n.date) lines.push('📅 ' + cap(fmtDay(n.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })) + (n.time ? ' · ' + n.time + ' h' : ''));
+  else if (n.priority && PRIO[n.priority]) lines.push('⚑ ' + PRIO[n.priority].label);
+  if (tag) lines.push('🏷️ ' + tag.name);
+  return lines.join('\n');
+}
+const waLink = (n, tags) => 'https://wa.me/?text=' + encodeURIComponent(shareText(n, tags));
+function gcalLink(n, tags) {
+  const tag = tags.find((t) => t.id === n.tagId);
+  const title = n.text.trim().split('\n')[0].slice(0, 120);
+  const details = [n.text.trim(), tag ? 'Etiqueta: ' + tag.name : '', 'Creado con Mi agenda'].filter(Boolean).join('\n\n');
+  const p = new URLSearchParams({ action: 'TEMPLATE', text: title, details });
+  if (n.date) {
+    const compact = (d) => ymd(d).replace(/-/g, '');
+    if (n.time) {
+      const [h, m] = n.time.split(':').map(Number);
+      const s = parseYmd(n.date); s.setHours(h, m, 0, 0);
+      const e = new Date(s.getTime() + 3600e3);
+      const f = (x) => compact(x) + 'T' + pad(x.getHours()) + pad(x.getMinutes()) + '00';
+      p.set('dates', f(s) + '/' + f(e));
+      try { p.set('ctz', Intl.DateTimeFormat().resolvedOptions().timeZone); } catch { }
+    } else {
+      p.set('dates', compact(parseYmd(n.date)) + '/' + compact(addDays(parseYmd(n.date), 1)));
+    }
+  }
+  return 'https://calendar.google.com/calendar/render?' + p.toString().replace(/\+/g, '%20');
+}
+// Une título, texto y enlace compartidos sin repetir
+function joinShared(...items) {
+  let parts = [];
+  items.forEach((raw) => {
+    const s = String(raw || '').trim();
+    if (!s || parts.some((p) => p.includes(s))) return;
+    parts = parts.filter((p) => !s.includes(p));
+    parts.push(s);
+  });
+  return parts.join('\n');
+}
+
+/* ───────────── Fotos ───────────── */
+// Reduce la foto (máx. 1200 px de ancho, JPEG 0.75) antes de guardarla
+async function compressImage(file, maxW = 1200, q = 0.75) {
+  let src, w, h, cleanup = () => { };
+  try {
+    src = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    w = src.width; h = src.height; cleanup = () => src.close && src.close();
+  } catch {
+    const url = URL.createObjectURL(file);
+    src = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+    w = src.naturalWidth; h = src.naturalHeight; cleanup = () => URL.revokeObjectURL(url);
+  }
+  const k = Math.min(1, maxW / w);
+  const cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(h * k));
+  const c = document.createElement('canvas'); c.width = cw; c.height = ch;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(src, 0, 0, cw, ch);
+  cleanup();
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', q));
+  if (!blob) throw new Error('compress');
+  return blob;
+}
+
+const photoCache = new Map(); // id -> URL temporal de la foto
+const photoLoading = new Map();
+function loadPhotoUrl(id) {
+  if (photoCache.has(id)) return Promise.resolve(photoCache.get(id));
+  if (!photoLoading.has(id)) {
+    photoLoading.set(id, getPhoto(id)
+      .then((r) => { const u = r && r.blob ? URL.createObjectURL(r.blob) : null; if (u) photoCache.set(id, u); return u; })
+      .catch(() => null)
+      .finally(() => photoLoading.delete(id)));
+  }
+  return photoLoading.get(id);
+}
+function usePhotoUrls(ids) {
+  const list = ids || [];
+  const key = list.join('|');
+  const [, bump] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    list.forEach((id) => { if (id && !photoCache.has(id)) loadPhotoUrl(id).then(() => alive && bump((x) => x + 1)); });
+    return () => { alive = false; };
+  }, [key]);
+  return list.map((id) => (id ? photoCache.get(id) || null : null));
+}
+
+const ViewerCtx = createContext(() => { });
+
+function Thumbs({ ids, size = 72, className = '' }) {
+  const open = useContext(ViewerCtx);
+  const urls = usePhotoUrls(ids);
+  if (!ids || !ids.length) return null;
+  const ok = urls.filter(Boolean);
+  return (
+    <div className={'flex gap-2 overflow-x-auto no-bar ' + className}>
+      {ids.map((id, i) => (
+        <button key={id} onClick={(e) => { e.stopPropagation(); if (urls[i]) open(ok, ok.indexOf(urls[i])); }}
+          className="shrink-0 rounded-2xl overflow-hidden bg-black/10 active:scale-95 transition" style={{ width: size, height: size }}
+          aria-label={`Ver foto ${i + 1} a pantalla completa`}>
+          {urls[i] ? <img src={urls[i]} alt="" draggable={false} className="w-full h-full object-cover" />
+            : <span className="w-full h-full grid place-items-center opacity-50"><Icon n="image" s={20} /></span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// Visor a pantalla completa con zoom (pellizcar, doble toque, rueda del ratón) y deslizar entre fotos
+function PhotoViewer({ urls, index, onClose }) {
+  const [i, setI] = useState(Math.min(index, urls.length - 1));
+  const [zoomed, setZoomed] = useState(false);
+  const boxRef = useRef(null), imgRef = useRef(null);
+  const st = useRef({ s: 1, x: 0, y: 0 });
+  const ptrs = useRef(new Map());
+  const g = useRef(null), lastTap = useRef(0);
+  const many = urls.length > 1;
+
+  const apply = (anim, extraX = 0) => {
+    const el = imgRef.current; if (!el) return;
+    const { s, x, y } = st.current;
+    el.style.transition = anim ? 'transform .22s ease' : 'none';
+    el.style.transform = `translate(${x + extraX}px, ${y}px) scale(${s})`;
+    setZoomed(s > 1.01);
+  };
+  const clamp = () => {
+    const el = imgRef.current, box = boxRef.current; if (!el || !box) return;
+    const { s } = st.current;
+    if (s <= 1) { st.current = { s: 1, x: 0, y: 0 }; return; }
+    const mx = Math.max(0, (el.offsetWidth * s - box.clientWidth) / 2), my = Math.max(0, (el.offsetHeight * s - box.clientHeight) / 2);
+    st.current.x = Math.min(mx, Math.max(-mx, st.current.x));
+    st.current.y = Math.min(my, Math.max(-my, st.current.y));
+  };
+  const zoomAt = (ns, cx, cy) => {
+    const { s, x, y } = st.current;
+    ns = Math.min(6, Math.max(1, ns));
+    const k = ns / s;
+    st.current = { s: ns, x: cx - (cx - x) * k, y: cy - (cy - y) * k };
+    clamp();
+  };
+  const go = (d) => setI((v) => (v + d + urls.length) % urls.length);
+  useEffect(() => { st.current = { s: 1, x: 0, y: 0 }; apply(false); }, [i]);
+  useEffect(() => {
+    const k = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); onClose(); }
+      if (e.key === 'ArrowRight' && many) go(1);
+      if (e.key === 'ArrowLeft' && many) go(-1);
+    };
+    window.addEventListener('keydown', k, true);
+    return () => window.removeEventListener('keydown', k, true);
+  }, [many]);
+
+  const rel = (e) => { const r = boxRef.current.getBoundingClientRect(); return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2]; };
+  const begin = () => {
+    const pts = [...ptrs.current.values()], base = { ...st.current };
+    if (pts.length >= 2) { const [a, b] = pts; g.current = { pinch: true, d: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, c: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], base }; }
+    else if (pts.length === 1) g.current = { pinch: false, p: pts[0], base };
+    else g.current = null;
+  };
+  const down = (e) => {
+    try { boxRef.current.setPointerCapture(e.pointerId); } catch { }
+    ptrs.current.set(e.pointerId, rel(e));
+    if (ptrs.current.size === 1) {
+      const now = Date.now();
+      if (now - lastTap.current < 300) {
+        lastTap.current = 0;
+        const [cx, cy] = rel(e);
+        if (st.current.s > 1.01) st.current = { s: 1, x: 0, y: 0 }; else zoomAt(2.5, cx, cy);
+        apply(true); g.current = null; return;
+      }
+      lastTap.current = now;
+    }
+    begin();
+  };
+  const move = (e) => {
+    if (!ptrs.current.has(e.pointerId)) return;
+    ptrs.current.set(e.pointerId, rel(e));
+    const G = g.current; if (!G) return;
+    const pts = [...ptrs.current.values()];
+    if (G.pinch && pts.length >= 2) {
+      const [a, b] = pts;
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1]), c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      st.current = { ...G.base };
+      zoomAt(G.base.s * d / G.d, G.c[0], G.c[1]);
+      st.current.x += c[0] - G.c[0]; st.current.y += c[1] - G.c[1];
+      clamp(); apply(false);
+    } else if (!G.pinch && pts.length === 1) {
+      const dx = pts[0][0] - G.p[0], dy = pts[0][1] - G.p[1];
+      if (G.base.s > 1.01) { st.current = { ...G.base, x: G.base.x + dx, y: G.base.y + dy }; clamp(); apply(false); }
+      else if (many) apply(false, dx);
+    }
+  };
+  const up = (e) => {
+    const G = g.current;
+    const last = ptrs.current.get(e.pointerId);
+    ptrs.current.delete(e.pointerId);
+    if (G && !G.pinch && G.base.s <= 1.01 && ptrs.current.size === 0 && last) {
+      const dx = last[0] - G.p[0];
+      if (many && Math.abs(dx) > 60) { g.current = null; go(dx < 0 ? 1 : -1); return; }
+      apply(true);
+    }
+    if (st.current.s < 1.01) { st.current = { s: 1, x: 0, y: 0 }; apply(true); }
+    begin();
+  };
+  const wheel = (e) => { const [cx, cy] = rel(e); zoomAt(st.current.s * (e.deltaY < 0 ? 1.2 : 1 / 1.2), cx, cy); apply(false); };
+
+  return (
+    <div className="fixed inset-0 z-[90] bg-black text-white fade-in" role="dialog" aria-label="Foto a pantalla completa">
+      <div ref={boxRef} className="absolute inset-0 flex items-center justify-center overflow-hidden select-none" style={{ touchAction: 'none' }}
+        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={wheel}>
+        <img ref={imgRef} src={urls[i]} alt={`Foto ${i + 1}`} draggable={false} className="max-w-full max-h-full object-contain will-change-transform" />
+      </div>
+      <div className="absolute top-0 inset-x-0 flex items-center justify-between p-2 bg-gradient-to-b from-black/60 to-transparent" style={{ paddingTop: 'max(8px, env(safe-area-inset-top))' }}>
+        <span className="pl-3 text-[15px] tabular-nums opacity-85">{many ? `${i + 1} / ${urls.length}` : ''}</span>
+        <button aria-label="Cerrar" onClick={onClose} className="w-12 h-12 grid place-items-center rounded-full bg-white/15 active:scale-95 transition"><Icon n="x" s={24} /></button>
+      </div>
+      {many && !zoomed && (
+        <>
+          <button aria-label="Foto anterior" onClick={() => go(-1)} className="absolute left-2 top-1/2 -translate-y-1/2 w-12 h-12 grid place-items-center rounded-full bg-white/15"><Icon n="left" s={26} /></button>
+          <button aria-label="Foto siguiente" onClick={() => go(1)} className="absolute right-2 top-1/2 -translate-y-1/2 w-12 h-12 grid place-items-center rounded-full bg-white/15"><Icon n="right" s={26} /></button>
+        </>
+      )}
+      {!zoomed && <p className="absolute bottom-0 inset-x-0 text-center text-[13px] text-white/60 pb-5 pointer-events-none">Pellizca o toca dos veces para hacer zoom</p>}
+    </div>
+  );
+}
+
+/* Botones rápidos de cada nota: editar, WhatsApp y Google Calendar */
+function NoteActions({ n, tags, onEdit, color = 'var(--on)', border = 'var(--line)' }) {
+  const cls = 'h-10 px-3 rounded-full inline-flex items-center gap-1.5 text-[13px] font-semibold border active:scale-95 transition';
+  const st = { borderColor: border, color };
+  return (
+    <div className="flex flex-wrap gap-2">
+      {onEdit && <button onClick={onEdit} className={cls} style={st}><Icon n="pencil" s={15} />Editar</button>}
+      <a href={waLink(n, tags)} target="_blank" rel="noopener noreferrer" className={cls} style={st} aria-label="Enviar por WhatsApp">
+        <Icon n="chat" s={16} />WhatsApp
+      </a>
+      <a href={gcalLink(n, tags)} target="_blank" rel="noopener noreferrer" className={cls} style={st} aria-label="Añadir a Google Calendar">
+        <Icon n="calplus" s={16} />Google Calendar
+      </a>
+    </div>
+  );
 }
 
 /* ───────────── Analizador de fechas y horas en español ───────────── */
@@ -226,7 +482,7 @@ function Fab({ onClick }) {
 }
 
 /* Tarjeta de tarea (calendario y pendientes) */
-function TaskCard({ n, tags, dark, onDone, onDelete, showTime }) {
+function TaskCard({ n, tags, dark, onDone, onDelete, onEdit, showTime }) {
   const c = colorOf(n, tags), th = cardTheme(c, dark);
   const tag = tags.find((t) => t.id === n.tagId);
   return (
@@ -239,6 +495,7 @@ function TaskCard({ n, tags, dark, onDone, onDelete, showTime }) {
       )}
       <div className="flex-1 min-w-0">
         <p className="text-[16px] leading-snug break-words whitespace-pre-wrap">{n.text}</p>
+        <Thumbs ids={n.photos} size={76} className="mt-3" />
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-[13px]" style={{ color: th.sub }}>
           {tag && <span className="inline-flex items-center gap-1.5"><Dot c={tag.color} s={8} />{tag.name}</span>}
           {n.priority && !n.date && <span className="inline-flex items-center gap-1.5"><Dot c={PRIO[n.priority].color} s={8} />{PRIO[n.priority].label}</span>}
@@ -252,6 +509,7 @@ function TaskCard({ n, tags, dark, onDone, onDelete, showTime }) {
             <Icon n="trash" s={17} />Eliminar
           </button>
         </div>
+        <div className="mt-2"><NoteActions n={n} tags={tags} onEdit={onEdit} color={th.fg} border={th.sub} /></div>
       </div>
     </div>
   );
@@ -404,27 +662,51 @@ function TagEditor({ init, onSave, onDelete, onClose }) {
 /* ───────────── Creación de nota ───────────── */
 const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
 
-function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose }) {
-  const [text, setText] = useState('');
-  const [date, setDate] = useState(initialDate || '');
-  const [time, setTime] = useState('');
-  const [alertV, setAlertV] = useState('15');
-  const [prio, setPrio] = useState(null);
-  const [tagId, setTagId] = useState(null);
-  const [from, setFrom] = useState(null);
+function Composer({ tags, setTags, setNotes, dark, initialDate, editing, initial, onSaved, onClose }) {
+  const E = editing || {};
+  const [text, setText] = useState(editing ? E.text : (initial && initial.text) || '');
+  const [date, setDate] = useState(editing ? E.date || '' : initialDate || '');
+  const [time, setTime] = useState(editing ? E.time || '' : '');
+  const [alertV, setAlertV] = useState(E.alert != null ? String(E.alert) : '15');
+  const [prio, setPrio] = useState(E.priority || null);
+  const [tagId, setTagId] = useState(E.tagId || null);
+  const [from, setFrom] = useState(E.colorFrom || null);
+  const [photos, setPhotos] = useState(() => (E.photos || []).map((id) => ({ key: id, id })));
+  const [busy, setBusy] = useState(0);
+  const savingRef = useRef(false);
+  const openViewer = useContext(ViewerCtx);
+  const savedUrls = usePhotoUrls(photos.map((p) => p.id || null));
+  const photoUrls = photos.map((p, i) => p.url || savedUrls[i]);
   const [detected, setDetected] = useState(null);
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState('');
   const [msg, setMsg] = useState('');
   const [editTag, setEditTag] = useState(null);
   const S = useRef({}); S.current = { text, date, time };
-  const suppress = useRef(null), taRef = useRef(null), recRef = useRef(null);
+  const suppress = useRef(editing ? E.text : null), taRef = useRef(null), recRef = useRef(null);
   const today = ymd(new Date());
 
   useEffect(() => {
     const id = setTimeout(() => taRef.current && taRef.current.focus(), 80);
+    if (initial && initial.files && initial.files.length) addFiles(initial.files);
     return () => { clearTimeout(id); try { recRef.current && recRef.current.abort(); } catch { } };
   }, []);
+
+  async function addFiles(list) {
+    const files = Array.from(list || []).filter((f) => f && (!f.type || f.type.startsWith('image/')));
+    if (!files.length) return;
+    setBusy((b) => b + files.length);
+    for (const f of files) {
+      try {
+        const blob = await compressImage(f);
+        setPhotos((ps) => [...ps, { key: uid(), blob, url: URL.createObjectURL(blob) }]);
+      } catch { setMsg('No se pudo leer una de las imágenes.'); }
+      finally { setBusy((b) => b - 1); }
+    }
+  }
+  function removePhoto(key) {
+    setPhotos((ps) => ps.filter((p) => p.key !== key));
+  }
 
   function applyParse(src) {
     const r = parseES(src);
@@ -480,21 +762,44 @@ function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose
     } catch (err) { setListening(false); setMsg('No se pudo iniciar el dictado en esta vista.'); }
   }
 
-  function save() {
+  async function save() {
+    if (savingRef.current) return;
+    if (busy > 0) { setMsg('Espera un momento, preparando las fotos…'); return; }
     let t = S.current.text, d = S.current.date, tm = S.current.time;
-    const r = parseES(t);
-    if (r.found.length) { t = r.text; if (r.date) d = ymd(r.date); if (r.time) { tm = r.time; if (!d) d = today; } }
+    if (t !== suppress.current) {
+      const r = parseES(t);
+      if (r.found.length) { t = r.text; if (r.date) d = ymd(r.date); if (r.time) { tm = r.time; if (!d) d = today; } }
+    }
     t = t.trim();
+    if (!t && photos.length) t = 'Foto';
     if (!t) { setMsg('Escribe o dicta algo antes de guardar.'); taRef.current && taRef.current.focus(); return; }
+    savingRef.current = true;
     try { recRef.current && recRef.current.abort(); } catch { }
+    const ids = [];
+    try {
+      for (const p of photos) {
+        if (p.id) { ids.push(p.id); continue; }
+        const id = 'p-' + uid();
+        await putPhoto({ id, blob: p.blob, createdAt: Date.now() });
+        photoCache.set(id, p.url);
+        ids.push(id);
+      }
+    } catch {
+      savingRef.current = false;
+      setMsg('No se pudieron guardar las fotos. Puede que el móvil esté sin espacio.');
+      return;
+    }
+    const removed = (E.photos || []).filter((id) => !ids.includes(id));
+    if (removed.length) delPhotos(removed).catch(() => { });
     const n = {
-      id: uid(), text: t, date: d || null, time: d ? (tm || null) : null,
+      ...E,
+      id: editing ? E.id : uid(), text: t, date: d || null, time: d ? (tm || null) : null,
       alert: d && tm ? alertV : null, priority: d ? null : prio,
       tagId: tagId && tags.some((x) => x.id === tagId) ? tagId : null,
-      colorFrom: from, createdAt: Date.now(),
+      colorFrom: from, photos: ids, createdAt: editing ? E.createdAt : Date.now(),
     };
-    setNotes((ns) => [...ns, n]);
-    onSaved(n);
+    setNotes((ns) => (editing && ns.some((x) => x.id === n.id) ? ns.map((x) => (x.id === n.id ? n : x)) : [...ns, n]));
+    onSaved(n, editing);
   }
 
   useEffect(() => {
@@ -529,7 +834,7 @@ function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose
     <div className="absolute inset-0 z-30 bg-[var(--s)] flex flex-col sheet-up">
       <div className="flex items-center gap-1 px-2 pt-3 pb-1 shrink-0">
         <IconBtn label="Cerrar" onClick={onClose}><Icon n="x" /></IconBtn>
-        <h2 className="flex-1 text-[20px] font-semibold">Nueva nota</h2>
+        <h2 className="flex-1 text-[20px] font-semibold">{editing ? 'Editar nota' : 'Nueva nota'}</h2>
         <span className="text-[12px] text-[var(--on2)] pr-3 hidden sm:inline">Ctrl + Enter para guardar</span>
       </div>
 
@@ -565,6 +870,38 @@ function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose
           </div>
         </div>
         {msg && <p className="mt-3 text-[14px] text-[#d32f2f] dark:text-[#ff8a80]" role="status">{msg}</p>}
+
+        {/* Fotos */}
+        <section className="mt-6">
+          <h3 className="sec-h"><Icon n="image" s={16} />Fotos <span className="font-normal text-[var(--on2)]">(opcional)</span></h3>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="photo-btn">
+              <input type="file" accept="image/*" capture="environment" className="sr-only" onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+              <Icon n="camera" s={22} />Hacer foto
+            </label>
+            <label className="photo-btn">
+              <input type="file" accept="image/*" multiple className="sr-only" onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+              <Icon n="image" s={22} />Galería / Captura
+            </label>
+          </div>
+          {(photos.length > 0 || busy > 0) && (
+            <div className="flex gap-3 overflow-x-auto no-bar -mx-4 px-4 pt-3 pb-1">
+              {photos.map((p, i) => (
+                <div key={p.key} className="relative shrink-0 pop-in">
+                  <button onClick={() => { const ok = photoUrls.filter(Boolean); if (photoUrls[i]) openViewer(ok, ok.indexOf(photoUrls[i])); }}
+                    className="block w-[84px] h-[84px] rounded-2xl overflow-hidden bg-[var(--s1)] border border-[var(--line)]" aria-label={`Ver foto ${i + 1}`}>
+                    {photoUrls[i] && <img src={photoUrls[i]} alt="" draggable={false} className="w-full h-full object-cover" />}
+                  </button>
+                  <button onClick={() => removePhoto(p.key)} aria-label={`Quitar foto ${i + 1}`}
+                    className="absolute -top-2 -right-2 w-8 h-8 rounded-full bg-[var(--on)] text-[var(--s)] grid place-items-center shadow-md active:scale-90 transition">
+                    <Icon n="x" s={16} sw={2.6} />
+                  </button>
+                </div>
+              ))}
+              {busy > 0 && <div className="shrink-0 w-[84px] h-[84px] rounded-2xl bg-[var(--s1)] border border-[var(--line)] grid place-items-center"><span className="spinner" /></div>}
+            </div>
+          )}
+        </section>
 
         {/* Fecha y hora */}
         <section className="mt-6">
@@ -634,7 +971,7 @@ function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose
 
       <div className="shrink-0 p-4 pt-2 border-t border-[var(--line)] bg-[var(--s)]">
         <button onClick={save} className="w-full h-14 rounded-full bg-[var(--p)] text-[var(--onp)] text-[17px] font-semibold inline-flex items-center justify-center gap-2 active:scale-[.98] transition shadow-md">
-          <Icon n="check" s={22} />{date ? 'Guardar en el calendario' : 'Guardar en pendientes'}
+          <Icon n="check" s={22} />{editing ? 'Guardar cambios' : date ? 'Guardar en el calendario' : 'Guardar en pendientes'}
         </button>
       </div>
 
@@ -644,7 +981,7 @@ function Composer({ tags, setTags, setNotes, dark, initialDate, onSaved, onClose
 }
 
 /* ───────────── Calendario ───────────── */
-function CalendarView({ notes, tags, dark, ym, setYm, sel, setSel, filter, setFilter, onBack, onDone, onDelete, onNew }) {
+function CalendarView({ notes, tags, dark, ym, setYm, sel, setSel, filter, setFilter, onBack, onDone, onDelete, onNew, onEdit }) {
   const { y, m } = ym;
   const first = new Date(y, m, 1);
   const off = (first.getDay() + 6) % 7;
@@ -730,7 +1067,7 @@ function CalendarView({ notes, tags, dark, ym, setYm, sel, setSel, filter, setFi
               action={<button onClick={() => onNew(sel)} className="mt-4 h-11 px-5 rounded-full bg-[var(--p)] text-[var(--onp)] text-[15px] font-semibold inline-flex items-center gap-2"><Icon n="plus" s={18} />Añadir nota</button>} />
           ) : (
             <div className="grid gap-3">
-              {list.map((n) => <TaskCard key={n.id} n={n} tags={tags} dark={dark} showTime onDone={() => onDone(n, 'calendar')} onDelete={() => onDelete(n)} />)}
+              {list.map((n) => <TaskCard key={n.id} n={n} tags={tags} dark={dark} showTime onDone={() => onDone(n, 'calendar')} onDelete={() => onDelete(n)} onEdit={() => onEdit(n)} />)}
             </div>
           )}
         </section>
@@ -778,7 +1115,7 @@ const BUCKETS = [
   { l: 'Sin color', c: null },
 ];
 
-function PendingRow({ n, tags, open, onToggle, onDone, onDelete }) {
+function PendingRow({ n, tags, open, onToggle, onDone, onDelete, onEdit }) {
   const c = colorOf(n, tags);
   const tag = tags.find((t) => t.id === n.tagId);
   const first = n.text.split('\n')[0];
@@ -788,6 +1125,7 @@ function PendingRow({ n, tags, open, onToggle, onDone, onDelete }) {
         <button onClick={onToggle} aria-expanded={open} className="flex-1 min-w-0 h-full flex items-center gap-3 pl-2 text-left">
           <span className="w-1 h-6 rounded-full shrink-0" style={{ background: c || 'var(--line)' }} />
           <span className={'flex-1 min-w-0 truncate text-[15px] ' + (open ? 'font-semibold' : '')}>{first}</span>
+          {n.photos && n.photos.length > 0 && <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] text-[var(--on2)] tabular-nums"><Icon n="image" s={15} />{n.photos.length > 1 ? n.photos.length : ''}</span>}
           {tag && <span className="shrink-0 max-w-[30%] truncate text-[12px] font-semibold px-2 h-6 leading-6 rounded-full" style={{ background: tag.color, color: textOn(tag.color) }}>{tag.name}</span>}
         </button>
         <button aria-label="Marcar como hecha" title="Hecha" onClick={onDone} className="w-10 h-10 shrink-0 grid place-items-center rounded-full text-[#2e7d32] dark:text-[#81c784] hover:bg-[var(--s2)] active:scale-90 transition"><Icon n="check" s={19} sw={2.4} /></button>
@@ -797,11 +1135,13 @@ function PendingRow({ n, tags, open, onToggle, onDone, onDelete }) {
         <div className="overflow-hidden">
           <div className="pl-7 pr-4 pb-3 pt-0.5">
             <p className="text-[15px] leading-relaxed whitespace-pre-wrap break-words">{n.text}</p>
+            {open && <Thumbs ids={n.photos} size={88} className="mt-3" />}
             <p className="mt-2 text-[12px] text-[var(--on2)] flex flex-wrap gap-x-3 gap-y-1">
               {n.priority && PRIO[n.priority] && <span className="inline-flex items-center gap-1.5"><Dot c={PRIO[n.priority].color} s={8} />{PRIO[n.priority].label}</span>}
               {tag && <span className="inline-flex items-center gap-1.5"><Dot c={tag.color} s={8} />{tag.name}</span>}
               <span>Creada {fmtStamp(n.createdAt)}</span>
             </p>
+            {open && <div className="mt-3"><NoteActions n={n} tags={tags} onEdit={onEdit} /></div>}
           </div>
         </div>
       </div>
@@ -809,7 +1149,7 @@ function PendingRow({ n, tags, open, onToggle, onDone, onDelete }) {
   );
 }
 
-function PendingView({ notes, tags, onBack, onDone, onDelete, onNew }) {
+function PendingView({ notes, tags, onBack, onDone, onDelete, onNew, onEdit }) {
   const [openId, setOpenId] = useState(null);
   const list = notes.filter((n) => !n.date);
   const groups = BUCKETS.map((g, i) => ({ ...g, items: list.filter((n) => bucketOf(n, tags) === i).sort((a, b) => a.createdAt - b.createdAt) }))
@@ -832,7 +1172,7 @@ function PendingView({ notes, tags, onBack, onDone, onDelete, onNew }) {
               {g.items.map((n) => (
                 <PendingRow key={n.id} n={n} tags={tags} open={openId === n.id}
                   onToggle={() => setOpenId(openId === n.id ? null : n.id)}
-                  onDone={() => onDone(n, 'pending')} onDelete={() => onDelete(n)} />
+                  onDone={() => onDone(n, 'pending')} onDelete={() => onDelete(n)} onEdit={() => onEdit(n)} />
               ))}
             </ul>
           </section>
@@ -856,7 +1196,7 @@ function DoneView({ done, setDone, restore, onBack, ask, tags }) {
     <>
       <TopBar title="Tareas hechas" onBack={onBack}
         right={done.length > 0 && (
-          <button onClick={() => ask({ title: '¿Vaciar el historial?', body: `Se borrarán para siempre ${done.length} ${done.length === 1 ? 'tarea' : 'tareas'}.`, ok: 'Vaciar', onOk: () => setDone([]) })}
+          <button onClick={() => ask({ title: '¿Vaciar el historial?', body: `Se borrarán para siempre ${done.length} ${done.length === 1 ? 'tarea' : 'tareas'}.`, ok: 'Vaciar', onOk: () => { delPhotos(done.flatMap((d) => d.photos || [])).catch(() => { }); setDone([]); } })}
             className="h-10 px-4 mr-2 rounded-full text-[14px] font-semibold text-[#d32f2f] dark:text-[#ff8a80]">Vaciar</button>
         )} />
       <div className="px-4 pb-3 shrink-0">
@@ -876,6 +1216,7 @@ function DoneView({ done, setDone, restore, onBack, ask, tags }) {
                     <span className="w-1.5 self-stretch rounded-full shrink-0" style={{ background: d.color || '#9aa0b0' }} />
                     <div className="flex-1 min-w-0">
                       <p className="text-[16px] leading-snug break-words">{d.text}</p>
+                      <Thumbs ids={d.photos} size={52} className="mt-2" />
                       <p className="text-[13px] text-[var(--on2)] mt-1 flex items-center gap-1.5 flex-wrap">
                         <Icon n="check" s={14} />Hecha {fmtStamp(d.doneAt)}
                       </p>
@@ -885,7 +1226,7 @@ function DoneView({ done, setDone, restore, onBack, ask, tags }) {
                     </div>
                     <div className="flex flex-col gap-1 -mr-1">
                       <IconBtn label="Restaurar" onClick={() => restore(d)}><Icon n="undo" s={19} /></IconBtn>
-                      <IconBtn label="Eliminar definitivamente" onClick={() => ask({ title: '¿Eliminar para siempre?', body: `«${d.text.slice(0, 60)}» se borrará definitivamente.`, ok: 'Eliminar', onOk: () => setDone((x) => x.filter((y) => y.id !== d.id)) })}>
+                      <IconBtn label="Eliminar definitivamente" onClick={() => ask({ title: '¿Eliminar para siempre?', body: `«${d.text.slice(0, 60)}» se borrará definitivamente.`, ok: 'Eliminar', onOk: () => { delPhotos(d.photos).catch(() => { }); setDone((x) => x.filter((y) => y.id !== d.id)); } })}>
                         <Icon n="trash" s={19} />
                       </IconBtn>
                     </div>
@@ -915,7 +1256,46 @@ export default function App() {
   const [ym, setYm] = useState({ y: now.getFullYear(), m: now.getMonth() });
   const [sel, setSel] = useState(ymd(now));
   const [filter, setFilter] = useState('all');
+  const [viewer, setViewer] = useState(null);
+  const [update, setUpdate] = useState(false);
+  const [updateHidden, setUpdateHidden] = useState(false);
   const toastT = useRef(null);
+  const live = useRef({}); live.current = { notes, done, composer };
+  const openViewer = useCallback((urls, index) => { if (urls && urls.length) setViewer({ urls, index: Math.max(0, index) }); }, []);
+
+  // Nueva versión publicada: aviso arriba; si la app pasa a segundo plano sin una nota a medias, se recarga sola
+  useEffect(() => onUpdateReady(() => setUpdate(true)), []);
+  useEffect(() => {
+    if (!update) return;
+    const f = () => { if (document.visibilityState === 'hidden' && !live.current.composer) location.reload(); };
+    document.addEventListener('visibilitychange', f);
+    return () => document.removeEventListener('visibilitychange', f);
+  }, [update]);
+
+  // Contenido compartido desde otra app (WhatsApp, Chrome, Galería…)
+  useEffect(() => {
+    const q = new URLSearchParams(location.search);
+    if (!q.has('shared')) return;
+    try { history.replaceState(null, '', location.pathname); } catch { }
+    takeInbox().then((data) => {
+      if (!data) return;
+      setView('home');
+      setComposer({ date: '', init: { text: joinShared(data.title, data.text, data.url), files: data.files || [] }, k: Date.now() });
+    }).catch(() => { });
+  }, []);
+
+  // Pedir al navegador que no borre los datos, y limpiar fotos de notas ya eliminadas
+  useEffect(() => {
+    try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch { }
+    const t = setTimeout(() => {
+      photoKeys().then((keys) => {
+        const keep = new Set([...live.current.notes, ...live.current.done].flatMap((n) => n.photos || []));
+        const del = keys.filter((k) => !keep.has(k));
+        if (del.length) delPhotos(del);
+      }).catch(() => { });
+    }, 5000);
+    return () => clearTimeout(t);
+  }, []);
 
   const dark = mode === 'dark' || (mode === 'system' && sysDark);
   useEffect(() => {
@@ -956,13 +1336,16 @@ export default function App() {
     setNotes((ns) => [...ns, n]);
     showToast(n.date ? 'Restaurada en el calendario' : 'Restaurada en pendientes');
   }
-  function onSaved(n) {
+  function onSaved(n, prev) {
     setComposer(null);
+    if (prev && (prev.date !== n.date || prev.time !== n.time || String(prev.alert) !== String(n.alert))) {
+      setNotified((x) => x.filter((id) => id !== n.id));
+    }
     if (n.date) {
       const d = parseYmd(n.date);
       setYm({ y: d.getFullYear(), m: d.getMonth() }); setSel(n.date); setFilter('all'); setView('calendar');
-      showToast('Guardada para el ' + fmtDay(n.date, { weekday: 'long', day: 'numeric' }) + (n.time ? ' a las ' + n.time : ''));
-    } else { setView('pending'); showToast('Guardada en pendientes'); }
+      showToast(prev ? 'Cambios guardados' : 'Guardada para el ' + fmtDay(n.date, { weekday: 'long', day: 'numeric' }) + (n.time ? ' a las ' + n.time : ''));
+    } else { setView('pending'); showToast(prev ? 'Cambios guardados' : 'Guardada en pendientes'); }
   }
 
   // Avisos dentro de la app mientras está abierta
@@ -982,19 +1365,33 @@ export default function App() {
     return () => clearInterval(id);
   }, [notes, notified]);
 
-  const openNew = (date) => setComposer({ date: date || '' });
+  const openNew = (date) => setComposer({ date: date || '', k: Date.now() });
+  const openEdit = (n) => setComposer({ note: n, k: Date.now() });
   const alarm = alarms[0];
 
   return (
+    <ViewerCtx.Provider value={openViewer}>
     <div className="min-h-[100dvh] w-full flex items-center justify-center bg-[var(--outer)] sm:p-4">
       <div className="phone relative w-full sm:max-w-[420px] h-[100dvh] sm:h-[860px] sm:max-h-[calc(100dvh-32px)] sm:rounded-[40px] sm:border sm:border-[var(--line)] sm:shadow-2xl overflow-hidden flex flex-col bg-[var(--s)] text-[var(--on)]">
         {view === 'home' && <Home go={setView} notes={notes} tags={tags} mode={mode} cycleTheme={cycleTheme} doneCount={done.length} newNote={() => openNew('')} />}
         {view === 'calendar' && <CalendarView notes={notes} tags={tags} dark={dark} ym={ym} setYm={setYm} sel={sel} setSel={setSel} filter={filter} setFilter={setFilter}
-          onBack={() => setView('home')} onDone={markDone} onDelete={del} onNew={openNew} />}
-        {view === 'pending' && <PendingView notes={notes} tags={tags} dark={dark} onBack={() => setView('home')} onDone={markDone} onDelete={del} onNew={openNew} />}
+          onBack={() => setView('home')} onDone={markDone} onDelete={del} onNew={openNew} onEdit={openEdit} />}
+        {view === 'pending' && <PendingView notes={notes} tags={tags} dark={dark} onBack={() => setView('home')} onDone={markDone} onDelete={del} onNew={openNew} onEdit={openEdit} />}
         {view === 'done' && <DoneView done={done} setDone={setDone} restore={restore} tags={tags} onBack={() => setView('home')} ask={setDialog} />}
 
-        {composer && <Composer tags={tags} setTags={setTags} setNotes={setNotes} dark={dark} initialDate={composer.date} onSaved={onSaved} onClose={() => setComposer(null)} />}
+        {composer && <Composer key={composer.k} tags={tags} setTags={setTags} setNotes={setNotes} dark={dark} initialDate={composer.date}
+          editing={composer.note} initial={composer.init} onSaved={onSaved} onClose={() => setComposer(null)} />}
+
+        {update && !updateHidden && (
+          <div className="absolute top-3 inset-x-3 z-[58] rounded-full bg-[var(--p)] text-[var(--onp)] h-12 pl-4 pr-1.5 flex items-center gap-2 shadow-lg pop-in" role="status">
+            <Icon n="sparkles" s={18} />
+            <span className="flex-1 min-w-0 text-[14px] font-medium truncate">Nueva versión disponible</span>
+            <button onClick={() => location.reload()} className="h-9 px-4 rounded-full bg-[var(--onp)] text-[var(--p)] text-[14px] font-semibold inline-flex items-center gap-1.5 active:scale-95 transition">
+              <Icon n="refresh" s={16} />Actualizar
+            </button>
+            <button aria-label="Más tarde" onClick={() => setUpdateHidden(true)} className="w-9 h-9 grid place-items-center rounded-full"><Icon n="x" s={18} /></button>
+          </div>
+        )}
 
         {alarm && (
           <div className="absolute top-3 inset-x-3 z-[60] rounded-[24px] bg-[var(--on)] text-[var(--s)] p-4 shadow-2xl pop-in flex gap-3 items-start" role="alert">
@@ -1031,6 +1428,8 @@ export default function App() {
         )}
       </div>
     </div>
+    {viewer && <PhotoViewer urls={viewer.urls} index={viewer.index} onClose={() => setViewer(null)} />}
+    </ViewerCtx.Provider>
   );
 }
 
